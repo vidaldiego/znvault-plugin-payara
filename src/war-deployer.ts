@@ -1644,7 +1644,9 @@ export class WarDeployer {
         );
       }
       const result = await this.deployAutoWithPreparation(
-        publish, deploymentId, expectation, undefined, undefined, identity,
+        publish, deploymentId, expectation, undefined, undefined, {
+          identity, filesChanged: changedPaths.length, filesDeleted: deletions.length,
+        },
       );
       return {
         success: result.deployed,
@@ -2036,7 +2038,7 @@ export class WarDeployer {
     artifactExpectation?: DeploymentArtifactExpectation,
     outageOwnerId?: string,
     outageCapability?: string,
-    preparedIdentity?: WarArtifactIdentity,
+    prepared?: { identity: WarArtifactIdentity; filesChanged: number; filesDeleted: number },
   ): Promise<AutoDeployResult> {
     if (this.deployLock) {
       throw new Error('Deployment already in progress');
@@ -2080,7 +2082,7 @@ export class WarDeployer {
           await preparation(artifactBootEpoch);
         }
         let artifact = artifactExpectation
-          ? await this.verifyTargetArtifact(artifactExpectation, preparedIdentity)
+          ? await this.verifyTargetArtifact(artifactExpectation, prepared?.identity)
           : undefined;
         if (!(await this.warExists())) {
           throw new Error(`WAR_NOT_FOUND: No readable regular WAR exists at ${this.warPath}`);
@@ -2119,7 +2121,7 @@ export class WarDeployer {
           await this.fileLock.updateStep('verify');
           const { applications, deployed: isDeployed } = postStart;
           if (artifactExpectation) {
-            artifact = await this.verifyTargetArtifact(artifactExpectation, preparedIdentity);
+            artifact = await this.verifyTargetArtifact(artifactExpectation, prepared?.identity);
           }
           await this.markOutageDeploymentApplied(outageOwnerId, outageCapability);
 
@@ -2144,7 +2146,7 @@ export class WarDeployer {
           this.setDeploymentStep('verifying');
           await this.fileLock.updateStep('verify');
           if (artifactExpectation) {
-            artifact = await this.verifyTargetArtifact(artifactExpectation, preparedIdentity);
+            artifact = await this.verifyTargetArtifact(artifactExpectation, prepared?.identity);
           }
           const autoResult = {
             ...result,
@@ -2175,8 +2177,8 @@ export class WarDeployer {
       },
       result => ({
         success: result.deployed,
-        filesChanged: 0,
-        filesDeleted: 0,
+        filesChanged: prepared?.filesChanged ?? 0,
+        filesDeleted: prepared?.filesDeleted ?? 0,
         message: result.deployed ? 'Deployment successful' : 'Deployment failed',
         deploymentTime: result.deploymentTime,
         appName: this.appName,
@@ -2187,8 +2189,8 @@ export class WarDeployer {
       }),
       err => ({
         success: false,
-        filesChanged: 0,
-        filesDeleted: 0,
+        filesChanged: prepared?.filesChanged ?? 0,
+        filesDeleted: prepared?.filesDeleted ?? 0,
         message: getErrorMessage(err),
         deploymentTime: Date.now() - startTime,
         appName: this.appName,

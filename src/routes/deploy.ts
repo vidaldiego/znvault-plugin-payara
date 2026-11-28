@@ -91,7 +91,9 @@ export async function registerDeployRoutes(
     if (!deploymentId || checkDeploymentInProgress(deployer, deploymentId, reply)) return;
     try {
       const result = await deployer.activatePreparedWar(deploymentId);
-      return { deploymentId, ...result, completedAt: Date.now() };
+      const receipt = { deploymentId, ...result, completedAt: Date.now() };
+      if (result.success && result.deployed === true) return receipt;
+      return reply.code(500).send({ ...receipt, error: result.message });
     } catch (err) {
       logger.error({ err, deploymentId }, 'Prepared WAR deployment failed');
       return reply.code(deploymentMutationErrorStatus(err)).send({

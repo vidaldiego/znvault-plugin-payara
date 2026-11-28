@@ -25,6 +25,8 @@ it('verifies a delta before changing the live WAR and rejects a stale base on ac
   const target = war('new');
   const drifted = war('another release');
   const deploymentId = randomUUID();
+  const server = Fastify();
+  const token = 'local-test-only-payara-auth-token';
   const enterPayara = vi.fn(async (_label: string, run: () => Promise<unknown>) => run());
   const payara = {
     withMutationLease: enterPayara,
@@ -50,13 +52,22 @@ it('verifies a delta before changing the live WAR and rejects a stale base on ac
     expect(enterPayara).not.toHaveBeenCalled();
 
     await writeFile(path, drifted);
-    const result = await deployer.activatePreparedWar(deploymentId);
-    expect(result.success).toBe(false);
-    expect(result.message).toContain('ARTIFACT_BASE_DRIFT');
+    await registerRoutes(server, payara, deployer, pino({ level: 'silent' }), token);
+    const response = await server.inject({
+      method: 'POST',
+      url: '/deploy/activate',
+      headers: { authorization: `Bearer ${token}`, 'x-znvault-deployment-id': deploymentId },
+    });
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toMatchObject({
+      deploymentId, success: false, deployed: false,
+      error: expect.stringContaining('ARTIFACT_BASE_DRIFT'),
+    });
     expect(await readFile(path)).toEqual(drifted);
     await expect(deployer.activatePreparedWar(deploymentId)).rejects.toThrow('PREPARED_WAR_MISSING');
   } finally {
-    await deployer.cancelPreparedWar?.(deploymentId);
+    await deployer.cancelPreparedWar(deploymentId);
+    await server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -64,6 +75,7 @@ it('verifies a delta before changing the live WAR and rejects a stale base on ac
 
 it.each([
   { mode: 'full upload, hot deployment', aggressiveMode: false, force: true },
+  { mode: 'delta, hot deployment', aggressiveMode: false, force: false },
   { mode: 'delta, full restart', aggressiveMode: true, force: false },
 ])('prepares and activates a WAR over authenticated HTTP ($mode)', async ({ aggressiveMode, force }) => {
   const dir = await mkdtemp(join(tmpdir(), 'prepared-war-http-test-'));
@@ -127,6 +139,10 @@ it.each([
 
     const result = await candidate.activate();
     expect(result).toMatchObject({ success: true, result: { deployed: true } });
+    expect(deployer.getDeploymentStatus().lastResult).toMatchObject({
+      filesChanged: result.result?.filesChanged,
+      filesDeleted: result.result?.filesDeleted,
+    });
     expect(result.result?.artifact?.contentSha256).toBe(snapshot.contentSha256);
     expect(calculateWarEntryHashes(await readFile(path))).toEqual(snapshot.hashes);
     expect((await stat(path)).ino).toBe(stagedInode.ino);
