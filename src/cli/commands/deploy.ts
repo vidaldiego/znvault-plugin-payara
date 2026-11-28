@@ -4,6 +4,7 @@
 import AdmZip from 'adm-zip';
 import type {
   WarFileHashes,
+  DeployResult,
   WarArtifactIdentity,
   LocalWarArtifactSnapshot,
   DeploymentArtifactExpectation,
@@ -687,6 +688,165 @@ export async function deployChunked(
   }
 }
 
+export interface PreparedHostWar {
+  remainingMs(): number;
+  activate(): Promise<DeployOperationResult>;
+  cancel(): Promise<void>;
+}
+
+/** Send the delta (or the exact full WAR for recovery) without deploying it. */
+export async function prepareHostWar(
+  host: string,
+  port: number,
+  useTLS: boolean,
+  mutationAuthToken: string,
+  snapshot: LocalWarArtifactSnapshot,
+  force: boolean,
+): Promise<PreparedHostWar> {
+  const pluginUrl = buildPluginUrl(host, port, useTLS);
+  const auth = payaraRequestAuth(mutationAuthToken);
+  const deploymentId = createDeploymentId();
+  const deploymentHeaders = { [DEPLOYMENT_ID_HEADER]: deploymentId };
+  let sessionId: string | undefined;
+  const cancel = async () => {
+    await agentFetch(`${pluginUrl}/deploy/prepare/${deploymentId}`, {
+      method: 'DELETE', signal: AbortSignal.timeout(5000),
+    }, auth).catch(() => undefined);
+  };
+
+  try {
+    const recovery = force || !(await readDeploymentReadiness(host, port, mutationAuthToken, useTLS)).ready;
+    const remote = await readRemoteWarSnapshot(pluginUrl, mutationAuthToken);
+    const artifact = artifactExpectation(remote, snapshot);
+    const fullUpload = remote.artifact === null || recovery;
+    let request: RequestInit;
+    if (fullUpload) {
+      request = {
+        headers: {
+          ...deploymentHeaders,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(snapshot.size),
+          [EXPECTED_BASE_SHA256_HEADER]: artifact.expectedBaseSha256 ?? 'none',
+          [TARGET_CONTENT_SHA256_HEADER]: artifact.targetContentSha256,
+        },
+        body: snapshot.getBytes(),
+      };
+    } else {
+      const { changed, deleted } = calculateDiff(snapshot.hashes, remote.hashes);
+      const zip = new AdmZip(snapshot.getBytes());
+      // Even an empty diff must prepare and verify a candidate. A matching
+      // WAR on disk is not proof that Payara previously loaded it.
+      for (let i = 0; i < Math.max(1, changed.length); i += CHUNK_SIZE) {
+        const files = changed.slice(i, i + CHUNK_SIZE).map(path => {
+          const entry = zip.getEntry(path);
+          if (!entry) throw new Error(`Entry not found in WAR: ${path}`);
+          return { path, content: entry.getData().toString('base64') };
+        });
+        const chunk: ChunkedDeployResponse = await agentPost(
+          `${pluginUrl}/deploy/chunk`,
+          {
+            deploymentId, artifact, files, commit: false,
+            ...(sessionId ? { sessionId } : { deletions: deleted, expectedFiles: changed.length }),
+          },
+          i + CHUNK_SIZE >= changed.length ? DEPLOYMENT_TIMEOUT_MS : undefined,
+          auth,
+        );
+        if (chunk.deploymentId !== deploymentId || chunk.committed !== false
+          || !chunk.sessionId || (sessionId && chunk.sessionId !== sessionId)
+          || chunk.filesReceived !== Math.min(i + CHUNK_SIZE, changed.length)) {
+          throw new Error('Invalid WAR upload session receipt');
+        }
+        sessionId = chunk.sessionId;
+      }
+      request = {
+        headers: { ...deploymentHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId }),
+      };
+    }
+
+    const prepareStartedAt = performance.now();
+    const response = await agentFetch(`${pluginUrl}/deploy/prepare`, {
+      ...request, method: 'POST', signal: AbortSignal.timeout(DEPLOYMENT_TIMEOUT_MS),
+    }, auth);
+    if (!response.ok) {
+      throw new Error(`WAR preparation failed (HTTP ${response.status}): ${await response.text()}`);
+    }
+    const prepared = await response.json() as {
+      deploymentId?: string;
+      prepared?: boolean;
+      expiresInMs?: number;
+      artifact?: WarArtifactIdentity;
+    };
+    const { artifact: identity, expiresInMs } = prepared;
+    if (
+      prepared.deploymentId !== deploymentId || prepared.prepared !== true
+      || expiresInMs === undefined || !Number.isSafeInteger(expiresInMs) || expiresInMs <= 0
+      || !identity || identity.contentSha256 !== artifact.targetContentSha256
+      || !Number.isSafeInteger(identity.size) || identity.size <= 0
+      || !SHA256_PATTERN.test(identity.sha256)
+      || (fullUpload && (identity.sha256 !== snapshot.sha256 || identity.size !== snapshot.size))
+    ) {
+      throw new Error('Agent did not verify the requested prepared WAR');
+    }
+
+    // The agent starts its expiry when preparation is finished. Measuring
+    // from request dispatch gives a conservative bound without clock sync.
+    const earliestExpiry = prepareStartedAt + expiresInMs;
+    return {
+      remainingMs: () => earliestExpiry - performance.now(),
+      activate: async () => {
+        const progress = new ProgressReporter(true);
+        progress.setSilent(true);
+        const result = await agentPostWithStatus<DeployResult & { deploymentId: string }>(
+          `${pluginUrl}/deploy/activate`, {}, undefined, auth, deploymentId,
+        );
+        if (result.ok && result.data.deploymentId === deploymentId
+          && isVerifiedDeploymentResult(result.data, artifact.targetContentSha256, identity)) {
+          return { success: true, result: result.data };
+        }
+        if (!result.ok && result.inProgress) {
+          const polled = await pollDeploymentStatus(pluginUrl, deploymentId, progress, undefined, auth);
+          if (polled.success && isVerifiedDeploymentResult(polled.result, artifact.targetContentSha256, identity)) {
+            return { success: true, result: polled.result };
+          }
+          return { success: false, error: polled.error ?? 'Prepared WAR deployment could not be verified' };
+        }
+        return {
+          success: false,
+          error: result.ok ? result.data.message || 'Prepared WAR deployment could not be verified' : result.error,
+        };
+      },
+      cancel,
+    };
+  } catch (err) {
+    await cancel();
+    if (sessionId) {
+      await agentFetch(`${pluginUrl}/deploy/chunk/${sessionId}`, {
+        method: 'DELETE', signal: AbortSignal.timeout(5000),
+      }, auth).catch(() => undefined);
+    }
+    throw err;
+  }
+}
+
+async function readRemoteWarSnapshot(
+  pluginUrl: string,
+  mutationAuthToken: string,
+): Promise<RemoteWarSnapshot> {
+  let lastError = '';
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      return parseRemoteWarSnapshot(await agentGet<WarHashesResponse>(
+        `${pluginUrl}/hashes`, undefined, payaraRequestAuth(mutationAuthToken),
+      ));
+    } catch (err) {
+      lastError = getErrorMessage(err);
+      if (attempt < MAX_RETRIES) await new Promise(resolve => setTimeout(resolve, getRetryDelay(attempt)));
+    }
+  }
+  throw new Error(lastError);
+}
+
 /**
  * Deploy to a single host with progress reporting
  */
@@ -727,30 +887,13 @@ export async function deployToHost(
 
     // Even force/recovery uploads must bind to an exact base. A failed identity
     // readback is not evidence that the remote WAR is absent.
-    let remote: RemoteWarSnapshot | undefined;
-    let lastError = '';
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        const response = await agentGet<WarHashesResponse>(
-          `${pluginUrl}/hashes`,
-          undefined,
-          payaraRequestAuth(mutationAuthToken)
-        );
-        remote = parseRemoteWarSnapshot(response);
-        break;
-      } catch (err) {
-        lastError = getErrorMessage(err);
-        if (attempt < MAX_RETRIES) {
-          await new Promise(r => setTimeout(r, getRetryDelay(attempt)));
-        }
-      }
-    }
-    if (!remote) {
-      progress.hashFetchFailed(lastError, MAX_RETRIES);
-      return {
-        success: false,
-        error: `Artifact identity readback failed: ${lastError}`,
-      };
+    let remote: RemoteWarSnapshot;
+    try {
+      remote = await readRemoteWarSnapshot(pluginUrl, mutationAuthToken);
+    } catch (err) {
+      const message = getErrorMessage(err);
+      progress.hashFetchFailed(message, MAX_RETRIES);
+      return { success: false, error: `Artifact identity readback failed: ${message}` };
     }
 
     const expectedArtifact = artifactExpectation(remote, snapshot);

@@ -3,9 +3,9 @@
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { linkSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
+import { createReadStream, linkSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { writeFile, mkdir, rm, stat, lstat, readFile, open } from 'node:fs/promises';
+import { writeFile, mkdir, rm, stat, lstat, readFile, open, mkdtemp, rmdir, readdir } from 'node:fs/promises';
 import { join, dirname, normalize, isAbsolute, basename } from 'node:path';
 import AdmZip from 'adm-zip';
 import type { Logger } from 'pino';
@@ -156,6 +156,23 @@ export {
 // Re-export DeploymentStatus type for backwards compatibility
 export type { DeploymentStatus } from './deployment-status.js';
 
+export const PREPARED_WAR_TTL_MS = 15 * 60 * 1000;
+
+type WarUpdate = { changes: FileChange[]; deletions: string[] };
+
+interface PreparedWar {
+  id: string;
+  cancelled: boolean;
+  candidate?: {
+    path: string;
+    identity: WarArtifactIdentity;
+    expectation: DeploymentArtifactExpectation;
+    changedPaths: string[];
+    deletions: string[];
+    expiry: NodeJS.Timeout;
+  };
+}
+
 interface AutoDeployResult {
   deployed: boolean;
   applications: string[];
@@ -191,6 +208,7 @@ export class WarDeployer {
 
   // Lock to prevent concurrent deployments (in-memory)
   private deployLock = false;
+  private preparedWar?: PreparedWar;
 
   // File-based deployment lock for SIGTERM deferral
   private readonly fileLock: DeploymentLock;
@@ -1162,8 +1180,13 @@ export class WarDeployer {
 
   /** Prove the persisted logical WAR is exactly the caller's target. */
   private async verifyTargetArtifact(
-    expectation?: DeploymentArtifactExpectation
+    expectation?: DeploymentArtifactExpectation,
+    prepared?: WarArtifactIdentity,
   ): Promise<WarArtifactIdentity> {
+    if (prepared) {
+      await this.verifyPreparedBytes(this.warPath, prepared);
+      return prepared;
+    }
     const artifact = await this.getCurrentArtifactReadback();
     if (!artifact) {
       throw new Error('ARTIFACT_READBACK_FAILED: WAR is absent after deployment mutation');
@@ -1471,6 +1494,25 @@ export class WarDeployer {
     deletedFiles: string[],
     artifactExpectation?: DeploymentArtifactExpectation
   ): Promise<WarArtifactIdentity> {
+    const proposedArtifact = await this.buildWarDelta(changedFiles, deletedFiles, artifactExpectation);
+    this.assertProposedTargetArtifact(proposedArtifact, artifactExpectation);
+
+    const artifactBootEpoch = await this.payara.assertArtifactMutationAllowed(this.appName);
+    await this.replaceWarAtomically(
+      tempPath => writeFile(tempPath, proposedArtifact),
+      artifactBootEpoch,
+      artifactExpectation
+        ? { expectedBaseSha256: artifactExpectation.expectedBaseSha256 }
+        : undefined
+    );
+    return this.verifyTargetArtifact(artifactExpectation);
+  }
+
+  private async buildWarDelta(
+    changedFiles: FileChange[],
+    deletedFiles: string[],
+    artifactExpectation?: DeploymentArtifactExpectation,
+  ): Promise<Buffer> {
     return withTempDir('war-update', async (tempDir) => {
       this.logger.debug({
         changed: changedFiles.length,
@@ -1500,21 +1542,167 @@ export class WarDeployer {
       const newZip = new AdmZip();
       await addDirectoryToZip(newZip, tempDir, '');
       const proposedArtifact = newZip.toBuffer();
-      this.assertProposedTargetArtifact(proposedArtifact, artifactExpectation);
+      return proposedArtifact;
 
+    });
+  }
+
+  /** Build and verify a candidate without writing the live WAR or entering Payara's mutation lease. */
+  async prepareWar(
+    deploymentId: string,
+    expectation: DeploymentArtifactExpectation,
+    update: WarUpdate | Buffer,
+  ): Promise<WarArtifactIdentity> {
+    if (this.preparedWar || this.deployLock) {
+      throw new Error('PREPARED_WAR_BUSY: a WAR is being prepared or deployed');
+    }
+    this.assertOutageMutationAllowed();
+    const slot: PreparedWar = { id: deploymentId, cancelled: false };
+    this.preparedWar = slot;
+
+    let stagedPath: string | undefined;
+    try {
+      const isUpload = Buffer.isBuffer(update);
+      const startedAt = performance.now();
+      if (isUpload) await this.readArtifactBaseForMutation(expectation);
+      const bytes = isUpload ? update : await this.buildWarDelta(update.changes, update.deletions, expectation);
+      const hashes = calculateWarEntryHashes(bytes);
+      const contentSha256 = calculateWarContentSha256(hashes);
+      if (Object.keys(hashes).length === 0 || contentSha256 !== expectation.targetContentSha256) {
+        throw new Error('ARTIFACT_TARGET_MISMATCH: prepared WAR does not match the requested target');
+      }
+      const identity = {
+        size: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        contentSha256,
+      };
       const warDir = dirname(this.warPath);
       await mkdir(warDir, { recursive: true });
+      await this.clearAbandonedPreparedWars(warDir);
+      const stagingDir = await mkdtemp(join(warDir, this.stageDirectoryPrefix() + process.pid + '-'));
+      stagedPath = join(stagingDir, 'candidate');
+      const file = await open(stagedPath, 'wx', 0o600);
+      try {
+        await file.writeFile(bytes);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await this.verifyPreparedBytes(stagedPath, identity);
+      if (slot.cancelled) throw new Error('PREPARED_WAR_CANCELLED: preparation was cancelled');
+      this.assertArtifactBaseAtCommit(expectation.expectedBaseSha256);
 
-      const artifactBootEpoch = await this.payara.assertArtifactMutationAllowed(this.appName);
-      await this.replaceWarAtomically(
-        tempPath => writeFile(tempPath, proposedArtifact),
-        artifactBootEpoch,
-        artifactExpectation
-          ? { expectedBaseSha256: artifactExpectation.expectedBaseSha256 }
-          : undefined
+      const expiry = setTimeout(() => {
+        void this.cancelPreparedWar(deploymentId).catch(err =>
+          this.logger.warn({ err, deploymentId }, 'Could not release expired prepared WAR')
+        );
+      }, PREPARED_WAR_TTL_MS).unref();
+      slot.candidate = {
+        path: stagedPath, identity, expectation: { ...expectation }, expiry,
+        changedPaths: isUpload ? [] : update.changes.map(change => change.path),
+        deletions: isUpload ? [] : [...update.deletions],
+      };
+      this.logger.info({ deploymentId, preparationMs: Math.round(performance.now() - startedAt) }, 'WAR prepared and verified');
+      return identity;
+    } finally {
+      if (!slot.candidate) {
+        this.preparedWar = undefined;
+        if (stagedPath) await this.removePreparedPath(stagedPath);
+      }
+    }
+  }
+
+  async cancelPreparedWar(deploymentId: string): Promise<void> {
+    const slot = this.preparedWar;
+    if (slot?.id !== deploymentId) return;
+    slot.cancelled = true;
+    if (slot.candidate) {
+      this.preparedWar = undefined;
+      clearTimeout(slot.candidate.expiry);
+      await this.removePreparedPath(slot.candidate.path);
+    }
+  }
+
+  async activatePreparedWar(deploymentId: string): Promise<DeployResult> {
+    const slot = this.preparedWar;
+    if (slot?.id !== deploymentId || !slot.candidate || slot.cancelled) {
+      throw new Error('PREPARED_WAR_MISSING: the candidate is absent, expired, or belongs to a different deployment');
+    }
+    const { path, expiry, identity, expectation, changedPaths, deletions } = slot.candidate;
+    this.preparedWar = undefined;
+    clearTimeout(expiry);
+    const publish = async (artifactBootEpoch: string) => {
+      await this.verifyPreparedBytes(path, identity);
+      await this.replaceWarAtomically(path, artifactBootEpoch, {
+        expectedBaseSha256: expectation.expectedBaseSha256,
+      });
+    };
+    try {
+      if (this.aggressiveMode) {
+        return await this.deployWithFullRestart(
+          [], deletions, deploymentId, expectation, undefined, undefined, { publish, changedPaths, identity },
+        );
+      }
+      const result = await this.deployAutoWithPreparation(
+        publish, deploymentId, expectation, undefined, undefined, identity,
       );
-      return this.verifyTargetArtifact(artifactExpectation);
-    });
+      return {
+        success: result.deployed,
+        filesChanged: changedPaths.length,
+        filesDeleted: deletions.length,
+        message: result.deployed ? 'Deployment successful' : 'Deployment failed',
+        appName: this.appName,
+        ...result,
+      };
+    } finally {
+      await this.removePreparedPath(path);
+    }
+  }
+
+  private stageDirectoryPrefix(): string {
+    return `.${basename(this.warPath)}.prepare-war-`;
+  }
+
+  private async removePreparedPath(path: string): Promise<void> {
+    try {
+      await rm(path, { force: true });
+      await rmdir(dirname(path));
+    } catch (err) {
+      this.logger.warn({ err }, 'Could not remove prepared WAR staging');
+    }
+  }
+
+  private async clearAbandonedPreparedWars(warDir: string): Promise<void> {
+    const prefix = this.stageDirectoryPrefix();
+    const entries = await readdir(warDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+      const match = /^(\d+)-[a-zA-Z0-9]{6}$/u.exec(entry.name.slice(prefix.length));
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        // A missing process can no longer own a candidate. Retain any
+        // directory whose ownership cannot be established.
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+          await this.removePreparedPath(join(warDir, entry.name, 'candidate'));
+        }
+      }
+    }
+  }
+
+  private async verifyPreparedBytes(path: string, identity: WarArtifactIdentity): Promise<void> {
+    const hash = createHash('sha256');
+    let size = 0;
+    for await (const chunk of createReadStream(path)) {
+      size += chunk.length;
+      hash.update(chunk);
+    }
+    if (size !== identity.size || hash.digest('hex') !== identity.sha256) {
+      throw new Error('PREPARED_WAR_INVALID: candidate bytes no longer match the verified WAR');
+    }
   }
 
   /**
@@ -1848,6 +2036,7 @@ export class WarDeployer {
     artifactExpectation?: DeploymentArtifactExpectation,
     outageOwnerId?: string,
     outageCapability?: string,
+    preparedIdentity?: WarArtifactIdentity,
   ): Promise<AutoDeployResult> {
     if (this.deployLock) {
       throw new Error('Deployment already in progress');
@@ -1891,7 +2080,7 @@ export class WarDeployer {
           await preparation(artifactBootEpoch);
         }
         let artifact = artifactExpectation
-          ? await this.verifyTargetArtifact(artifactExpectation)
+          ? await this.verifyTargetArtifact(artifactExpectation, preparedIdentity)
           : undefined;
         if (!(await this.warExists())) {
           throw new Error(`WAR_NOT_FOUND: No readable regular WAR exists at ${this.warPath}`);
@@ -1930,7 +2119,7 @@ export class WarDeployer {
           await this.fileLock.updateStep('verify');
           const { applications, deployed: isDeployed } = postStart;
           if (artifactExpectation) {
-            artifact = await this.verifyTargetArtifact(artifactExpectation);
+            artifact = await this.verifyTargetArtifact(artifactExpectation, preparedIdentity);
           }
           await this.markOutageDeploymentApplied(outageOwnerId, outageCapability);
 
@@ -1955,7 +2144,7 @@ export class WarDeployer {
           this.setDeploymentStep('verifying');
           await this.fileLock.updateStep('verify');
           if (artifactExpectation) {
-            artifact = await this.verifyTargetArtifact(artifactExpectation);
+            artifact = await this.verifyTargetArtifact(artifactExpectation, preparedIdentity);
           }
           const autoResult = {
             ...result,
@@ -2382,7 +2571,7 @@ export class WarDeployer {
   }
 
   private async replaceWarAtomically(
-    writer: (tempPath: string) => void | Promise<void>,
+    candidate: string | ((tempPath: string) => void | Promise<void>),
     artifactBootEpoch?: string,
     commitOptions?: {
       noOverwrite?: boolean;
@@ -2407,13 +2596,13 @@ export class WarDeployer {
       }
     }
 
-    const tempPath = join(
+    const tempPath = typeof candidate === 'string' ? candidate : join(
       warDir,
       `.${basename(this.warPath)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
     );
 
     try {
-      await writer(tempPath);
+      if (typeof candidate !== 'string') await candidate(tempPath);
       const tempHandle = await open(tempPath, 'r+');
       try {
         const initialTempMetadata = await tempHandle.stat();
@@ -2669,6 +2858,11 @@ export class WarDeployer {
     artifactExpectation?: DeploymentArtifactExpectation,
     outageOwnerId?: string,
     outageCapability?: string,
+    prepared?: {
+      publish: (artifactBootEpoch: string) => Promise<void>;
+      changedPaths: string[];
+      identity: WarArtifactIdentity;
+    },
   ): Promise<FullDeployResult> {
     // Check in-memory lock first (quick check for same-process concurrency)
     if (this.deployLock) {
@@ -2678,6 +2872,7 @@ export class WarDeployer {
     const deploymentId = requestedDeploymentId
       ?? `deploy-${Date.now()}-${randomBytes(4).toString('hex')}`;
     const timings: FullDeployResult['timings'] = {};
+    const changedPaths = prepared?.changedPaths ?? changedFiles.map(file => file.path);
     return this.withDeploymentTracking(
       deploymentId,
       async () => {
@@ -2704,19 +2899,21 @@ export class WarDeployer {
         this.withPayaraLease(`full-restart-deploy:${this.appName}`, async () => {
       await this.beginOutageRollout(outageOwnerId, outageCapability, artifactExpectation);
 
+      if (prepared) this.assertArtifactBaseAtCommit(artifactExpectation?.expectedBaseSha256);
+
       // Start deployment journal
       await this.journal.start({
         deploymentId,
         warPath: this.warPath,
         appName: this.appName,
         contextRoot: this.contextRoot,
-        changedFiles: changedFiles.map(f => f.path),
+        changedFiles: changedPaths,
         deletedFiles,
       });
 
       this.logger.info({
         deploymentId,
-        changed: changedFiles.length,
+        changed: changedPaths.length,
         deleted: deletedFiles.length,
         aggressiveMode: true,
       }, 'Starting full deployment with restart');
@@ -2728,13 +2925,16 @@ export class WarDeployer {
       await this.journal.updateStep('war-update');
 
       const warUpdateStart = Date.now();
-      let artifact: WarArtifactIdentity | undefined = await this.applyChangesWithoutDeploy(
-        changedFiles,
-        deletedFiles,
-        artifactExpectation,
-        outageOwnerId,
-        outageCapability,
-      );
+      let artifact: WarArtifactIdentity | undefined;
+      if (prepared) {
+        const epoch = await this.payara.assertArtifactMutationAllowed(this.appName);
+        await prepared.publish(epoch);
+        artifact = await this.verifyTargetArtifact(artifactExpectation, prepared?.identity);
+      } else {
+        artifact = await this.applyChangesWithoutDeploy(
+          changedFiles, deletedFiles, artifactExpectation, outageOwnerId, outageCapability,
+        );
+      }
       timings.warUpdate = Date.now() - warUpdateStart;
       this.logger.info({ duration: timings.warUpdate }, 'WAR file updated');
 
@@ -2807,7 +3007,7 @@ export class WarDeployer {
 
       const { applications, deployed: isDeployed } = postStart;
       if (artifactExpectation) {
-        artifact = await this.verifyTargetArtifact(artifactExpectation);
+        artifact = await this.verifyTargetArtifact(artifactExpectation, prepared?.identity);
       }
       await this.markOutageDeploymentApplied(outageOwnerId, outageCapability);
 
@@ -2830,7 +3030,7 @@ export class WarDeployer {
 
       return {
         success: true,
-        filesChanged: changedFiles.length,
+        filesChanged: changedPaths.length,
         filesDeleted: deletedFiles.length,
         message: 'Deployment with full restart completed successfully',
         deploymentTime: totalDuration,
@@ -2857,7 +3057,7 @@ export class WarDeployer {
 
       return {
         success: false,
-        filesChanged: changedFiles.length,
+        filesChanged: changedPaths.length,
         filesDeleted: deletedFiles.length,
         message: getErrorMessage(err),
         deploymentTime: totalDuration,
@@ -2880,7 +3080,7 @@ export class WarDeployer {
       result => result,
       err => ({
         success: false,
-        filesChanged: changedFiles.length,
+        filesChanged: changedPaths.length,
         filesDeleted: deletedFiles.length,
         message: getErrorMessage(err),
         deploymentTime: Date.now() - startTime,

@@ -58,6 +58,7 @@ vi.mock('@zincapp/znvault-deploy-core', async (importActual) => {
 // Mock deployToHost — this is where we observe deploy order per host
 vi.mock('../src/cli/commands/deploy.js', () => ({
   deployToHost: vi.fn(),
+  prepareHostWar: vi.fn(),
 }));
 
 // ---------------------------------------------------------------------------
@@ -685,4 +686,83 @@ describe('9. suppressMixedClassWarning option', () => {
     await executeListrDeployment(strategy, HOSTS, options);
     expect(options.ctx.output.warn).toHaveBeenCalledWith(expect.stringContaining('serving'));
   });
+});
+
+describe('WAR preparation barrier', () => {
+  it('waits for every candidate before draining its batch', async () => {
+    const hosts = [SERVING_1, SERVING_2, SERVING_3];
+    const snapshot = { contentSha256: 'candidate' } as NonNullable<ListrDeployOptions['artifactSnapshot']>;
+    const ready = new Set<string>();
+    const cancelled = new Set<string>();
+    let releaseLast!: () => void;
+    const blocked = new Promise<void>(resolve => { releaseLast = resolve; });
+
+    vi.mocked(deployMod.prepareHostWar).mockImplementation(async (host) => {
+      if (host === SERVING_3) await blocked;
+      ready.add(host);
+      return {
+        remainingMs: () => 900000,
+        activate: async () => makeSuccessResult(),
+        cancel: async () => { cancelled.add(host); },
+      };
+    });
+    vi.mocked(haproxyMod.drainServer).mockImplementation(async (_config, host) => {
+      if (host === SERVING_1) {
+        expect(ready).toEqual(new Set([SERVING_1]));
+      } else {
+        expect(ready).toEqual(new Set(hosts));
+      }
+      return { success: true, results: [] };
+    });
+
+    const run = executeListrDeployment(
+      parseDeploymentStrategy('1+R'), hosts, makeOptions(hosts, { artifactSnapshot: snapshot })
+    );
+    await vi.waitFor(() => expect(deployMod.prepareHostWar).toHaveBeenCalledTimes(3));
+    expect(haproxyMod.drainServer).toHaveBeenCalledTimes(1);
+    releaseLast();
+    const result = await run;
+    expect(result.successful).toBe(3);
+    expect(cancelled).toEqual(new Set(hosts));
+    expect(deployMod.deployToHost).not.toHaveBeenCalled();
+  });
+
+  it('cancels prepared siblings and leaves the whole batch serving when preparation fails', async () => {
+    const hosts = [SERVING_1, SERVING_2];
+    const snapshot = { contentSha256: 'candidate' } as NonNullable<ListrDeployOptions['artifactSnapshot']>;
+    const cancel = vi.fn(async () => {});
+    const activate = vi.fn(async () => makeSuccessResult());
+    vi.mocked(deployMod.prepareHostWar).mockImplementation(async host => {
+      if (host === SERVING_2) throw new Error('candidate digest mismatch');
+      return { remainingMs: () => 900000, activate, cancel };
+    });
+
+    const result = await executeListrDeployment(
+      parseDeploymentStrategy('parallel'), hosts, makeOptions(hosts, { artifactSnapshot: snapshot })
+    );
+    expect(result.successful).toBe(0);
+    expect(haproxyMod.drainServer).not.toHaveBeenCalled();
+    expect(activate).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+
+  it('keeps a node serving when preparation expires during the configured drain window', async () => {
+    const hosts = [SERVING_1];
+    const snapshot = { contentSha256: 'candidate' } as NonNullable<ListrDeployOptions['artifactSnapshot']>;
+    const cancel = vi.fn(async () => {});
+    const activate = vi.fn(async () => makeSuccessResult());
+    vi.mocked(deployMod.prepareHostWar).mockResolvedValue({
+      remainingMs: () => 21000, activate, cancel,
+    });
+    const options = makeOptions(hosts, { artifactSnapshot: snapshot });
+    options.haproxy!.drainWaitSeconds = 40;
+
+    const result = await executeListrDeployment(parseDeploymentStrategy('1+R'), hosts, options);
+    expect(result.results.get(SERVING_1)?.error).toContain('expires before the activation budget');
+    expect(haproxyMod.drainServer).not.toHaveBeenCalled();
+    expect(activate).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
 });

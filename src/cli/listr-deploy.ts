@@ -4,7 +4,7 @@
 import { Listr, ListrTask, PRESET_TIMER } from 'listr2';
 import type { LocalWarArtifactSnapshot, WarFileHashes } from '../types.js';
 import type { CLIPluginContext, DeploymentStrategy, DeployToHostResult, HealthCheckConfig, HAProxyConfig, QuiesceConfig } from './types.js';
-import { deployToHost } from './commands/deploy.js';
+import { deployToHost, prepareHostWar, type PreparedHostWar } from './commands/deploy.js';
 import { ProgressReporter } from './progress.js';
 import type {
   HostAnalysis,
@@ -24,6 +24,7 @@ import {
   type AgentRequestAuth,
 } from '@zincapp/znvault-deploy-core';
 import { getErrorMessage } from '../utils/error.js';
+import { AGENT_TIMEOUT_MS } from './constants.js';
 
 /**
  * Context passed through Listr tasks
@@ -166,7 +167,8 @@ export function partitionHostsByClass(
 export function createHostTask(
   host: string,
   options: ListrDeployOptions,
-  isWorker = false
+  isWorker = false,
+  preparedWar?: () => Promise<PreparedHostWar>,
 ): ListrTask<DeployContext> {
   const analysis = options.analysisMap.get(host);
   const connInfo = options.connectionMap?.get(host);
@@ -196,6 +198,7 @@ export function createHostTask(
       // quiesce step and the finally (resume) share the ONE authoritative source.
       // (const inside a try block is not visible in its finally block.)
       let requestAuth: AgentRequestAuth | undefined;
+      let candidate: PreparedHostWar | undefined;
       let failureRecorded = false;
       let successRecorded = false;
       try {
@@ -204,6 +207,11 @@ export function createHostTask(
           throw new Error(`Payara credential was not loaded for host '${host}'`);
         }
         requestAuth = { bearerToken: mutationAuthToken };
+
+        if (preparedWar) {
+          task.output = 'Preparing and verifying batch WARs...';
+          candidate = await preparedWar();
+        }
 
         // --- Drain from HAProxy ---
         if (shouldDrain) {
@@ -277,7 +285,9 @@ export function createHostTask(
 
         task.output = 'Starting deployment...';
 
-        const result = options.artifactSnapshot
+        const result = candidate
+          ? await candidate.activate()
+          : options.artifactSnapshot
           ? options.outageOwnerId
             ? await deployToHost(
               options.ctx,
@@ -435,6 +445,7 @@ export function createHostTask(
             await resumeScheduler(host, port, useTLS, requestAuth);
           } catch { /* best-effort; auto-resume backstop */ }
         }
+        await candidate?.cancel();
       }
     },
     rendererOptions: {
@@ -447,6 +458,68 @@ export function createHostTask(
 /**
  * Execute deployment using Listr2 for proper concurrent progress display
  */
+function createBatchHostTasks(
+  hosts: string[],
+  options: ListrDeployOptions,
+  isWorker = false,
+): ListrTask<DeployContext>[] {
+  const snapshot = options.artifactSnapshot;
+  if (!snapshot || options.outageOwnerId) {
+    return hosts.map(host => createHostTask(host, options, isWorker));
+  }
+
+  async function prepareBatch(): Promise<Map<string, PreparedHostWar>> {
+    const candidates = new Map<string, PreparedHostWar>();
+    const results = await Promise.allSettled(hosts.map(async host => {
+      const credential = options.mutationAuthTokens.get(host);
+      if (!credential) throw new Error(`Payara credential was not loaded for host '${host}'`);
+      const connection = options.connectionMap?.get(host);
+      const candidate = await prepareHostWar(
+        host,
+        connection?.port ?? options.port,
+        connection?.tls ?? options.useTLS ?? false,
+        credential,
+        snapshot!,
+        options.force || options.analysisMap.get(host)?.isFullUpload === true,
+      );
+      candidates.set(host, candidate);
+    }));
+    const errors = results.flatMap((result, index) =>
+      result.status === 'rejected' ? [`${hosts[index]}: ${getErrorMessage(result.reason)}`] : []
+    );
+    for (const [host, candidate] of candidates) {
+      // Budget the work that can occur before /activate reaches the agent.
+      // Quiesce and the last status probe can each consume their HTTP timeout.
+      const haproxy = options.haproxy;
+      const drainMs = haproxy?.serverMap[host]
+        ? (haproxy.sshTimeout ?? 10000) + (haproxy.drainWaitSeconds ?? 5) * 1000
+        : 0;
+      const schedulerMs = options.quiesce?.enabled
+        ? (options.hostConfigs?.[host]?.quiesceTimeoutMs ?? options.quiesce.drainTimeoutMs ?? 120000)
+          + 2 * AGENT_TIMEOUT_MS
+        : 0;
+      const requiredMs = drainMs + schedulerMs + AGENT_TIMEOUT_MS;
+      if (!(candidate.remainingMs() > requiredMs)) {
+        errors.push(`${host}: verified WAR expires before the activation budget`);
+      }
+    }
+    if (errors.length > 0) {
+      await Promise.allSettled([...candidates.values()].map(candidate => candidate.cancel()));
+      throw new Error(`Batch WAR preparation failed: ${errors.join('; ')}`);
+    }
+    return candidates;
+  }
+
+  // Every host in a batch awaits the same barrier, including the worker batch.
+  // The first task starts it, and no traffic or scheduler state is changed
+  // until every candidate has been verified.
+  let preparation: Promise<Map<string, PreparedHostWar>> | undefined;
+  return hosts.map(host => createHostTask(host, options, isWorker, async () => {
+    preparation ??= prepareBatch();
+    return (await preparation).get(host)!;
+  }));
+}
+
 export async function executeListrDeployment(
   strategy: DeploymentStrategy,
   hosts: string[],
@@ -526,7 +599,7 @@ export async function executeListrDeployment(
       ? `${batchLabel} (${batchHosts.length} host${batchHosts.length > 1 ? 's' : ''})`
       : undefined;
 
-    const hostTasks = batchHosts.map(host => createHostTask(host, options));
+    const hostTasks = createBatchHostTasks(batchHosts, options);
 
     if (strategy.isCanary) {
       // Canary: show batch grouping
@@ -630,7 +703,7 @@ export async function executeListrDeployment(
   // serving deployment. The command-level receipt gate still exits non-zero.
   // Don't touch workers if serving is broken (servingAborted short-circuits).
   if (workers.length > 0 && !servingAborted) {
-    const workerTasks = workers.map(host => createHostTask(host, options, /* isWorker */ true));
+    const workerTasks = createBatchHostTasks(workers, options, /* isWorker */ true);
     const workerListrOptions = {
       concurrent: workers.length > 1,
       // Non-blocking for serving rollout: never throw out of the worker batch. createHostTask also

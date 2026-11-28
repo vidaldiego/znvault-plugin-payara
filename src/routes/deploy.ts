@@ -25,7 +25,7 @@ import {
   validateDeployRequest,
   decodeFileContents,
 } from './helpers.js';
-import { outageCapabilitySha256 } from '../war-deployer.js';
+import { outageCapabilitySha256, PREPARED_WAR_TTL_MS } from '../war-deployer.js';
 
 /**
  * Register deployment routes
@@ -43,6 +43,70 @@ export async function registerDeployRoutes(
   ctx: RouteContext
 ): Promise<void> {
   const { deployer, sessionStore, logger } = ctx;
+
+  // These are separate routes so an older agent cannot interpret preparation
+  // as an instruction to deploy.
+  fastify.post<{ Body: Buffer | { sessionId: string } }>('/deploy/prepare', async (request, reply) => {
+    const deploymentId = resolveDeploymentId(request.headers[DEPLOYMENT_ID_HEADER], reply);
+    if (!deploymentId) return;
+
+    try {
+      let artifact;
+      if (Buffer.isBuffer(request.body)) {
+        artifact = resolveBinaryArtifactExpectation(
+          request.headers[EXPECTED_BASE_SHA256_HEADER],
+          request.headers[TARGET_CONTENT_SHA256_HEADER],
+          reply,
+        );
+        if (!artifact) return;
+        const candidate = await deployer.prepareWar(deploymentId, artifact, request.body);
+        return { deploymentId, prepared: true, artifact: candidate, expiresInMs: PREPARED_WAR_TTL_MS };
+      }
+
+      const sessionId = request.body?.sessionId;
+      const session = typeof sessionId === 'string' ? sessionStore.get(sessionId) : undefined;
+      if (
+        !session || session.deploymentId !== deploymentId || session.outageOwnerId
+        || session.files.length !== session.expectedFiles
+      ) {
+        return reply.code(409).send({ error: 'Missing, incomplete, or unrelated WAR upload session' });
+      }
+      sessionStore.delete(session.id);
+      const candidate = await deployer.prepareWar(deploymentId, session.artifact, {
+        changes: decodeFileContents(session.files),
+        deletions: session.deletions,
+      });
+      return { deploymentId, prepared: true, artifact: candidate, expiresInMs: PREPARED_WAR_TTL_MS };
+    } catch (err) {
+      logger.error({ err, deploymentId }, 'WAR preparation failed');
+      return reply.code(deploymentMutationErrorStatus(err)).send({
+        deploymentId,
+        error: getErrorMessage(err),
+      });
+    }
+  });
+
+  fastify.post('/deploy/activate', async (request, reply) => {
+    const deploymentId = resolveDeploymentId(request.headers[DEPLOYMENT_ID_HEADER], reply);
+    if (!deploymentId || checkDeploymentInProgress(deployer, deploymentId, reply)) return;
+    try {
+      const result = await deployer.activatePreparedWar(deploymentId);
+      return { deploymentId, ...result, completedAt: Date.now() };
+    } catch (err) {
+      logger.error({ err, deploymentId }, 'Prepared WAR deployment failed');
+      return reply.code(deploymentMutationErrorStatus(err)).send({
+        deploymentId,
+        error: getErrorMessage(err),
+      });
+    }
+  });
+
+  fastify.delete<{ Params: { deploymentId: string } }>('/deploy/prepare/:deploymentId', async (request, reply) => {
+    const deploymentId = resolveDeploymentId(request.params.deploymentId, reply);
+    if (!deploymentId) return;
+    await deployer.cancelPreparedWar(deploymentId);
+    return reply.code(204).send();
+  });
 
   /**
    * POST /deploy
