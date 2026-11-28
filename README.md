@@ -1098,6 +1098,27 @@ Each class inherits the following fields from the config level unless the class 
 
 Classes deploy in **array order** — the order you list them in `classes` is the deploy order. A `blocking` class must fully succeed (all nodes healthy) before the next class starts. A **non-blocking** class's failure is recorded as a warning but never aborts the run.
 
+For a rolling `payara deploy run`, every agent in a batch builds and verifies
+its candidate WAR on the live WAR filesystem before HAProxy drain or scheduler
+quiesce. A healthy node receives the existing file delta. Recovery nodes receive
+the exact full WAR. Preparation leaves the current WAR and Payara untouched.
+A failed preparation cancels the batch's successful preparations and stops it
+before drain. The CLI also verifies that every candidate remains valid for the
+configured drain and quiesce windows.
+
+The activation request consumes that operation's candidate. The agent uses the
+existing deployment lock and boot ownership checks, confirms the original WAR
+digest, renames the prepared WAR atomically and verifies the deployed artifact.
+A lost preparation expires after 15 minutes and must be prepared again. Update the
+Payara CLI plugin and agent plugins together. A CLI using this protocol stops
+before drain if an agent does not support preparation.
+
+The agent logs `WAR prepared and verified` with the preparation duration and
+`asadmin deploy finished` with the duration and outcome of each deploy
+command attempt. Application initialization can run within that command. If
+measuring ZincAPI separately, correlate its initialization and ready markers
+from the same server log window and report their overlap with the command.
+
 `blocking` defaults:
 - **`true`** — if the resolved `haproxy` is present and has a non-empty `serverMap` (the class drains, so failures matter).
 - **`false`** — if there is no `haproxy` or the `serverMap` is empty (e.g. a worker class).

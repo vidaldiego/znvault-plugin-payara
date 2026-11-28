@@ -1399,8 +1399,21 @@ export class PayaraManager {
       return result.stdout;
     }
 
-    const result = await this.execCommand(this.asadmin, asadminArgs, timeout);
-    return result.stdout;
+    const deployStartedAt = args[0] === 'deploy' ? performance.now() : undefined;
+    let succeeded = false;
+    try {
+      const result = await this.execCommand(this.asadmin, asadminArgs, timeout);
+      succeeded = true;
+      return result.stdout;
+    } finally {
+      if (deployStartedAt !== undefined) {
+        this.logger.info({
+          domain: this.domain,
+          durationMs: Math.round(performance.now() - deployStartedAt),
+          succeeded,
+        }, 'asadmin deploy finished');
+      }
+    }
   }
 
   /**
